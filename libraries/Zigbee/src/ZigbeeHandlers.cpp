@@ -19,9 +19,29 @@
 #if CONFIG_ZB_ENABLED
 
 #include "esp_ota_ops.h"
-#if CONFIG_ZB_DELTA_OTA  // Delta OTA, code is prepared for this feature but not enabled by default
-#include "esp_delta_ota_ops.h"
-#endif
+
+/* Image writer used by the OTA client. These defaults write a full app image;
+ * the application can override them (strong symbols) to accept other formats,
+ * e.g. esp_delta_ota patches. */
+static esp_ota_handle_t s_default_ota_handle = 0;
+extern "C" __attribute__((weak)) esp_err_t zbOtaWriterBegin(const esp_partition_t *partition) {
+  // Sequential writes: avoid a full-partition erase before the first Image Block Request.
+  return esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &s_default_ota_handle);
+}
+extern "C" __attribute__((weak)) esp_err_t zbOtaWriterWrite(const void *data, size_t len) {
+  return esp_ota_write(s_default_ota_handle, data, len);
+}
+extern "C" __attribute__((weak)) esp_err_t zbOtaWriterEnd(void) {
+  esp_err_t ret = esp_ota_end(s_default_ota_handle);
+  s_default_ota_handle = 0;
+  return ret;
+}
+extern "C" __attribute__((weak)) void zbOtaWriterAbort(void) {
+  if (s_default_ota_handle) {
+    esp_ota_abort(s_default_ota_handle);
+    s_default_ota_handle = 0;
+  }
+}
 #include "ZigbeeOTAFileParser.h"
 
 static const esp_partition_t *s_ota_partition = NULL;
@@ -51,7 +71,7 @@ static void zb_ota_notify_complete(bool success) {
 
 static void zb_ota_reset_receive_state() {
   if (s_ota_handle) {
-    esp_ota_abort(s_ota_handle);
+    zbOtaWriterAbort();
     s_ota_handle = 0;
   }
   s_ota_partition = NULL;
@@ -66,7 +86,7 @@ static void zb_ota_reset_receive_state() {
 // and user notify happen in PROGRESS_ABORT (stack nests ABORT when out.result is ABORT).
 static void zb_ota_fail_receive() {
   if (s_ota_handle) {
-    esp_ota_abort(s_ota_handle);
+    zbOtaWriterAbort();
     s_ota_handle = 0;
   }
   s_ota_partition = NULL;
@@ -99,13 +119,10 @@ static esp_err_t zb_ota_prepare_receive(uint32_t image_size) {
   }
 
   zb_ota_file_parser_init(&s_ota_file_parser, image_size);
-#if CONFIG_ZB_DELTA_OTA
-  esp_err_t ret = esp_delta_ota_begin(s_ota_partition, 0, &s_ota_handle);
-#else
-  // Sequential writes: avoid a full-partition erase in START before the first Image Block
-  // Request (ZHA aborts if that stalls ~30s). esp-zigbee-sdk ota_client uses size 0 instead.
-  esp_err_t ret = esp_ota_begin(s_ota_partition, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_handle);
-#endif
+  esp_err_t ret = zbOtaWriterBegin(s_ota_partition);
+  if (ret == ESP_OK) {
+    s_ota_handle = 1;  // session marker only: the writer owns the real esp_ota handle
+  }
   if (ret != ESP_OK) {
     log_e("Zigbee - Failed to begin OTA partition, status: %s", esp_err_to_name(ret));
     zb_ota_reset_receive_state();
@@ -534,11 +551,7 @@ static esp_err_t zb_ota_upgrade_status_handler(ezb_zcl_ota_upgrade_client_progre
             ret = ESP_ERR_INVALID_SIZE;
             break;
           }
-#if CONFIG_ZB_DELTA_OTA
-          ret = esp_delta_ota_write(s_ota_handle, s_ota_file_parser.element.val, s_ota_file_parser.element.length);
-#else
-          ret = esp_ota_write(s_ota_handle, s_ota_file_parser.element.val, s_ota_file_parser.element.length);
-#endif
+          ret = zbOtaWriterWrite(s_ota_file_parser.element.val, s_ota_file_parser.element.length);
           if (ret != ESP_OK) {
             log_e("Zigbee - Failed to write OTA data, status: %s", esp_err_to_name(ret));
             break;
@@ -575,11 +588,7 @@ static esp_err_t zb_ota_upgrade_status_handler(ezb_zcl_ota_upgrade_client_progre
         zb_ota_fail_receive();
         break;
       }
-#if CONFIG_ZB_DELTA_OTA
-      ret = esp_delta_ota_end(s_ota_handle);
-#else
-      ret = esp_ota_end(s_ota_handle);
-#endif
+      ret = zbOtaWriterEnd();
       if (ret != ESP_OK) {
         log_e("Zigbee - Failed to end OTA partition, status: %s", esp_err_to_name(ret));
         zb_ota_fail_receive();
