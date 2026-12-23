@@ -21,9 +21,6 @@
 #if CONFIG_ZB_ENABLED
 
 #include "esp_ota_ops.h"
-#if CONFIG_ZB_DELTA_OTA  // Delta OTA, code is prepared for this feature but not enabled by default
-#include "esp_delta_ota_ops.h"
-#endif
 
 //OTA Upgrade defines and variables
 #define OTA_ELEMENT_HEADER_LEN 6 /* OTA element format header size include tag identifier and length field */
@@ -39,6 +36,19 @@ typedef enum esp_ota_element_tag_id_e {
 static const esp_partition_t *s_ota_partition = NULL;
 static esp_ota_handle_t s_ota_handle = 0;
 static bool s_tagid_received = false;
+
+/* Image writer used by the OTA client. These defaults write a full app image;
+ * the application can override them (strong symbols) to accept other formats,
+ * e.g. esp_delta_ota patches. */
+extern "C" __attribute__((weak)) esp_err_t zbOtaWriterBegin(const esp_partition_t *partition) {
+  return esp_ota_begin(partition, 0, &s_ota_handle);
+}
+extern "C" __attribute__((weak)) esp_err_t zbOtaWriterWrite(const void *data, size_t len) {
+  return esp_ota_write(s_ota_handle, data, len);
+}
+extern "C" __attribute__((weak)) esp_err_t zbOtaWriterEnd(void) {
+  return esp_ota_end(s_ota_handle);
+}
 
 // forward declaration of all implemented handlers
 static esp_err_t zb_attribute_set_handler(const esp_zb_zcl_set_attr_value_message_t *message);
@@ -377,11 +387,7 @@ static esp_err_t zb_ota_upgrade_status_handler(const esp_zb_zcl_ota_upgrade_valu
         start_time = esp_timer_get_time();
         s_ota_partition = esp_ota_get_next_update_partition(NULL);
         assert(s_ota_partition);
-#if CONFIG_ZB_DELTA_OTA
-        ret = esp_delta_ota_begin(s_ota_partition, 0, &s_ota_handle);
-#else
-        ret = esp_ota_begin(s_ota_partition, 0, &s_ota_handle);
-#endif
+        ret = zbOtaWriterBegin(s_ota_partition);
         if (ret != ESP_OK) {
           log_e("Zigbee - Failed to begin OTA partition, status: %s", esp_err_to_name(ret));
           for (std::list<ZigbeeEP *>::iterator it = Zigbee.ep_objects.begin(); it != Zigbee.ep_objects.end(); ++it) {
@@ -405,11 +411,7 @@ static esp_err_t zb_ota_upgrade_status_handler(const esp_zb_zcl_ota_upgrade_valu
             }
             return ret;
           }
-#if CONFIG_ZB_DELTA_OTA
-          ret = esp_delta_ota_write(s_ota_handle, payload, payload_size);
-#else
-          ret = esp_ota_write(s_ota_handle, (const void *)payload, payload_size);
-#endif
+          ret = zbOtaWriterWrite((const void *)payload, payload_size);
           if (ret != ESP_OK) {
             log_e("Zigbee - Failed to write OTA data to partition, status: %s", esp_err_to_name(ret));
             for (std::list<ZigbeeEP *>::iterator it = Zigbee.ep_objects.begin(); it != Zigbee.ep_objects.end(); ++it) {
@@ -438,11 +440,7 @@ static esp_err_t zb_ota_upgrade_status_handler(const esp_zb_zcl_ota_upgrade_valu
         for (std::list<ZigbeeEP *>::iterator it = Zigbee.ep_objects.begin(); it != Zigbee.ep_objects.end(); ++it) {
           (*it)->zbOTAState(false);  // Notify that OTA is no longer active
         }
-#if CONFIG_ZB_DELTA_OTA
-        ret = esp_delta_ota_end(s_ota_handle);
-#else
-        ret = esp_ota_end(s_ota_handle);
-#endif
+        ret = zbOtaWriterEnd();
         if (ret != ESP_OK) {
           log_e("Zigbee - Failed to end OTA partition, status: %s", esp_err_to_name(ret));
           return ret;
